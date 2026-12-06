@@ -87,10 +87,12 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-/// Requested total surface height in pixels (suggestion bar + keys). Width spans
-/// the output.
+/// Default dimensions of the floating keyboard in logical pixels.
+/// Height includes the suggestion bar.
 const KBD_HEIGHT: u32 = 312;
 const KBD_WIDTH: u32 = 600;
+
+/// Width of the dedicated drag handle.
 const DRAG_W: i32 = 48;
 /// Height of the suggestion bar strip at the top of the surface.
 const SUGGEST_H: u32 = 48;
@@ -172,6 +174,8 @@ fn main() {
     // The keyboard surface: bottom layer-shell, spanning the screen width, never
     // taking keyboard focus (so the focused app keeps typing into its field).
     let surface = compositor.create_surface(&qh);
+    // Anchor to the bottom-left so layer margins can position
+    // the floating keyboard along both axes.
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("swype-kbd"), None);
     layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
@@ -340,6 +344,23 @@ fn main() {
             .blocking_dispatch(&mut app)
             .expect("wayland dispatch failed");
     }
+}
+
+/// Calculate the keyboard's position relative to its drag-start
+/// position, using cumulative pointer displacement.
+///
+/// Vertical displacement is inverted because the layer surface
+/// is anchored to the bottom of the output.
+fn drag_position(
+    start_x: i32,
+    start_y: i32,
+    dx: i32,
+    dy: i32,
+) -> (i32, i32) {
+    (
+        (start_x + dx).max(0),
+        (start_y - dy).max(0),
+    )
 }
 
 struct App {
@@ -1043,8 +1064,12 @@ impl App {
         let dx = (x - origin_x).round() as i32;
         let dy = (y - origin_y).round() as i32;
     
-        let new_x = (self.drag_start_x + dx).max(0);
-        let new_y = (self.drag_start_y - dy).max(0);
+        let (new_x, new_y) = drag_position(
+            self.drag_start_x,
+            self.drag_start_y,
+            dx,
+            dy,
+        );
     
         // Don't reposition if nothing has changed.
         if new_x == self.offset_x && new_y == self.offset_y {
@@ -1053,11 +1078,6 @@ impl App {
     
         self.offset_x = new_x;
         self.offset_y = new_y;
-    
-        eprintln!(
-            "DRAG: pointer=({:.1}, {:.1}) delta=({}, {}) offset=({}, {})",
-            x, y, dx, dy, self.offset_x, self.offset_y
-        );
     
         self.layer.set_margin(
             0,
@@ -2174,5 +2194,56 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+#[cfg(test)]
+mod drag_tests {
+    use super::drag_position;
+
+    #[test]
+    fn horizontal_drag() {
+        assert_eq!(drag_position(0, 0, 100, 0), (100, 0));
+    }
+
+    #[test]
+    fn vertical_drag() {
+        assert_eq!(drag_position(0, 0, 0, -100), (0, 100));
+    }
+
+    #[test]
+    fn diagonal_drag() {
+        assert_eq!(drag_position(0, 0, 355, -20), (355, 20));
+    }
+
+    #[test]
+    fn drag_from_existing_position() {
+        assert_eq!(drag_position(300, 200, 50, -25), (350, 225));
+    }
+
+    #[test]
+    fn reverse_direction() {
+        assert_eq!(drag_position(300, 200, -50, 25), (250, 175));
+    }
+
+    #[test]
+    fn clamp_left_boundary() {
+        assert_eq!(drag_position(20, 100, -50, 0), (0, 100));
+    }
+
+    #[test]
+    fn clamp_bottom_boundary() {
+        assert_eq!(drag_position(100, 20, 0, 50), (100, 0));
+    }
+
+    #[test]
+    fn repeated_displacement_does_not_accumulate() {
+        for _ in 0..1000 {
+            assert_eq!(drag_position(0, 0, 241, 0), (241, 0));
+        }
+    }
+
+    #[test]
+    fn zero_displacement_preserves_position() {
+        assert_eq!(drag_position(300, 200, 0, 0), (300, 200));
     }
 }
