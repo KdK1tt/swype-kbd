@@ -89,7 +89,8 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 
 /// Requested total surface height in pixels (suggestion bar + keys). Width spans
 /// the output.
-const KBD_HEIGHT: u32 = 300;
+const KBD_HEIGHT: u32 = 260;
+const KBD_WIDTH: u32 = 500;
 /// Height of the suggestion bar strip at the top of the surface.
 const SUGGEST_H: u32 = 48;
 /// Height of the collapsed "handle" the keyboard shrinks to when auto-hidden and
@@ -172,12 +173,12 @@ fn main() {
     let surface = compositor.create_surface(&qh);
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("swype-kbd"), None);
-    layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_anchor(Anchor::BOTTOM);
     // In auto-hide mode we start collapsed to the handle and expand on the first
     // input-method `activate`; otherwise we dock full-height immediately.
     let initial_h = if auto_hide { HANDLE_HEIGHT } else { KBD_HEIGHT };
-    layer.set_size(0, initial_h);
-    layer.set_exclusive_zone(initial_h as i32);
+    layer.set_size(KBD_WIDTH, initial_h);
+    layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
@@ -688,8 +689,8 @@ impl App {
         self.gesture.clear();
         self.prev_dyn = None;
         let h = if expanded { KBD_HEIGHT } else { HANDLE_HEIGHT };
-        self.layer.set_size(0, h);
-        self.layer.set_exclusive_zone(h as i32);
+        self.layer.set_size(KBD_WIDTH, h);
+        self.layer.set_exclusive_zone(-1);
         self.layer.commit();
     }
 
