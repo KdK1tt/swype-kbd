@@ -89,8 +89,9 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 
 /// Requested total surface height in pixels (suggestion bar + keys). Width spans
 /// the output.
-const KBD_HEIGHT: u32 = 260;
-const KBD_WIDTH: u32 = 500;
+const KBD_HEIGHT: u32 = 312;
+const KBD_WIDTH: u32 = 600;
+const DRAG_W: i32 = 48;
 /// Height of the suggestion bar strip at the top of the surface.
 const SUGGEST_H: u32 = 48;
 /// Height of the collapsed "handle" the keyboard shrinks to when auto-hidden and
@@ -173,7 +174,7 @@ fn main() {
     let surface = compositor.create_surface(&qh);
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("swype-kbd"), None);
-    layer.set_anchor(Anchor::BOTTOM);
+    layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
     // In auto-hide mode we start collapsed to the handle and expand on the first
     // input-method `activate`; otherwise we dock full-height immediately.
     let initial_h = if auto_hide { HANDLE_HEIGHT } else { KBD_HEIGHT };
@@ -305,6 +306,11 @@ fn main() {
         gesture: Vec::new(),
         gesture_start: None,
         pressing: false,
+        drag_origin: None,
+        drag_start_x: 0,
+        drag_start_y: 0,
+        offset_x: 0,
+        offset_y: 0,
         suggestions: Vec::new(),
         last_committed: None,
         left: String::new(),
@@ -409,6 +415,14 @@ struct App {
     gesture: Vec<(f32, f32, u32)>,
     gesture_start: Option<Instant>,
     pressing: bool,
+    /// Surface-local point where the keyboard was grabbed.
+    drag_origin: Option<(f64, f64)>,
+    drag_start_x: i32,
+    drag_start_y: i32,
+    /// Horizontal displacement from the centered position.
+    offset_x: i32,
+    /// Vertical displacement from the bottom edge.
+    offset_y: i32,
     /// Current suggestion-bar candidates (slot 0 is the committed word).
     suggestions: Vec<String>,
     /// The word last committed by a gesture, for tap-to-replace.
@@ -683,6 +697,7 @@ impl App {
             return;
         }
         self.expanded = expanded;
+        self.drag_origin = None;
         // Abandon any in-flight press so a collapse mid-gesture leaves no state.
         self.pressing = false;
         self.pressed = None;
@@ -765,12 +780,40 @@ impl App {
             // Suggestion bar (top strip): the selected word sits in a rounded
             // pill, thin separators divide the rest.
             cv.fill_rect(0, 0, w as i32, SUGGEST_H as i32, COL_SUGGEST_BG);
+            // Floating keyboard movement handle.
+            cv.fill_round_rect(
+                6,
+                6,
+                DRAG_W - 12,
+                SUGGEST_H as i32 - 12,
+                PILL_RADIUS,
+                COL_KEY_FN,
+            );
+
+            cv.text_centered(
+                &self.font,
+                "✥",
+                0,
+                0,
+                DRAG_W,
+                SUGGEST_H as i32,
+                24.0,
+                COL_LABEL,
+            );
+
+            cv.fill_rect(
+                DRAG_W,
+                10,
+                1,
+                SUGGEST_H as i32 - 20,
+                COL_SUGGEST_SEP,
+            );
             let n = self.suggestions.len().min(4);
             if n > 0 {
-                let cellw = sw / n as i32;
+                let cellw = (sw - DRAG_W).max(0) / n as i32;
                 let ssize = (SUGGEST_H as f32 * 0.42).round();
                 for (i, word) in self.suggestions.iter().take(4).enumerate() {
-                    let cx = i as i32 * cellw;
+                    let cx = DRAG_W + i as i32 * cellw;
                     if i == 0 {
                         let m = 6;
                         cv.fill_round_rect(
@@ -955,6 +998,13 @@ impl App {
         // A press in the suggestion bar acts on the tapped word: complete the
         // word being typed, or replace the word a gesture just committed.
         if (py as u32) < SUGGEST_H {
+            // The movement button takes precedence over suggestions.
+        if px >= 0.0 && px < DRAG_W as f32 {
+            self.drag_origin = Some((x, y));
+            self.drag_start_x = self.offset_x;
+            self.drag_start_y = self.offset_y;
+            return;
+        } 
             // The hide chevron at the right edge collapses back to the handle.
             if self.auto_hide && px >= self.sugg_width() as f32 {
                 self.set_expanded(false);
@@ -989,6 +1039,36 @@ impl App {
     }
 
     fn on_motion(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
+    if let Some((origin_x, origin_y)) = self.drag_origin {
+        let dx = (x - origin_x).round() as i32;
+        let dy = (y - origin_y).round() as i32;
+    
+        let new_x = (self.drag_start_x + dx).max(0);
+        let new_y = (self.drag_start_y - dy).max(0);
+    
+        // Don't reposition if nothing has changed.
+        if new_x == self.offset_x && new_y == self.offset_y {
+            return;
+        }
+    
+        self.offset_x = new_x;
+        self.offset_y = new_y;
+    
+        eprintln!(
+            "DRAG: pointer=({:.1}, {:.1}) delta=({}, {}) offset=({}, {})",
+            x, y, dx, dy, self.offset_x, self.offset_y
+        );
+    
+        self.layer.set_margin(
+            0,
+            0,
+            self.offset_y,
+            self.offset_x,
+        );
+    
+        self.layer.commit();
+        return;
+    }
         if !self.pressing {
             return;
         }
@@ -1005,6 +1085,9 @@ impl App {
     }
 
     fn on_release(&mut self, qh: &QueueHandle<Self>) {
+        if self.drag_origin.take().is_some() {
+        return;
+        }
         if !self.pressing {
             return;
         }
@@ -1028,6 +1111,7 @@ impl App {
 
     /// Abandon an in-progress press without committing anything (touch cancel).
     fn on_cancel(&mut self, qh: &QueueHandle<Self>) {
+        self.drag_origin = None;
         self.pressing = false;
         self.pressed = None;
         self.gesture.clear();
@@ -1327,11 +1411,23 @@ impl App {
     /// Which suggestion (if any) sits under pixel x in the suggestion bar.
     fn suggestion_at(&self, px: f32) -> Option<String> {
         let n = self.suggestions.len().min(4);
-        if n == 0 {
+
+        if n == 0
+            || px < DRAG_W as f32
+            || px >= self.sugg_width() as f32
+        {
             return None;
         }
-        let cell = self.sugg_width() as f32 / n as f32;
-        let idx = ((px / cell) as usize).min(n - 1);
+
+        let cell = (self.sugg_width() - DRAG_W) / n as i32;
+
+        if cell <= 0 {
+            return None;
+        }
+
+        let idx = (((px - DRAG_W as f32) / cell as f32) as usize)
+            .min(n - 1);
+
         Some(self.suggestions[idx].clone())
     }
 
@@ -1764,7 +1860,7 @@ impl LayerShellHandler for App {
     ) {
         let (mut w, mut h) = configure.new_size;
         if w == 0 {
-            w = 1920;
+            w = KBD_WIDTH;
         }
         if h == 0 {
             h = KBD_HEIGHT;
