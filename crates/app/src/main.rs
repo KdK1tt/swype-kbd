@@ -275,6 +275,7 @@ fn main() {
         registry_state: RegistryState::new(&globals),
         seat_state,
         output_state: OutputState::new(&globals, &qh),
+        current_output: None,
         shm,
         pool,
         layer,
@@ -367,6 +368,8 @@ struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
+    /// Output currently containing the keyboard.
+    current_output: Option<wl_output::WlOutput>,
     shm: Shm,
     pool: SlotPool,
     layer: LayerSurface,
@@ -1059,17 +1062,54 @@ impl App {
         self.draw(qh);
     }
 
+        /// Get the logical dimensions of the keyboard's current output.
+    fn output_dimensions(&self) -> Option<(i32, i32)> {
+        let output = self.current_output.as_ref()?;
+        let info = self.output_state.info(output)?;
+
+        // Prefer compositor-provided logical dimensions.
+        if let Some(size) = info.logical_size {
+            return Some(size);
+        }
+
+        // Fall back to the current display mode and integer scale.
+        let mode = info.modes.iter().find(|mode| mode.current)?;
+        let (mut w, mut h) = mode.dimensions;
+
+        if matches!(
+            info.transform,
+            wl_output::Transform::_90
+                | wl_output::Transform::_270
+                | wl_output::Transform::Flipped90
+                | wl_output::Transform::Flipped270
+        ) {
+            std::mem::swap(&mut w, &mut h);
+        }
+
+        let scale = info.scale_factor.max(1);
+
+        Some((w / scale, h / scale))
+    }
+
     fn on_motion(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
     if let Some((origin_x, origin_y)) = self.drag_origin {
         let dx = (x - origin_x).round() as i32;
         let dy = (y - origin_y).round() as i32;
     
-        let (new_x, new_y) = drag_position(
+        let (mut new_x, mut new_y) = drag_position(
             self.drag_start_x,
             self.drag_start_y,
             dx,
             dy,
         );
+        
+        if let Some((output_w, output_h)) = self.output_dimensions() {
+            let max_x = (output_w - KBD_WIDTH as i32).max(0);
+            let max_y = (output_h - KBD_HEIGHT as i32).max(0);
+        
+            new_x = new_x.min(max_x);
+            new_y = new_y.min(max_y);
+        }
     
         // Don't reposition if nothing has changed.
         if new_x == self.offset_x && new_y == self.offset_y {
@@ -1851,8 +1891,13 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        self.current_output = Some(output.clone());
+
+        if let Some(info) = self.output_state.info(output) {
+        eprintln!("Keyboard output info: {:#?}", info);
+        }
     }
 
     fn surface_leave(
@@ -1860,8 +1905,11 @@ impl CompositorHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        if self.current_output.as_ref() == Some(output) {
+            self.current_output = None;
+        }
     }
 }
 
